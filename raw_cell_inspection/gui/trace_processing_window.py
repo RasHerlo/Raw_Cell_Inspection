@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from raw_cell_inspection.gui.export_png import export_figure, png_button, safe_filename
 from raw_cell_inspection.gui.image_panel import KIND_COLORS, LUT_NAMES, lookup_table
 from raw_cell_inspection.gui.trace_panel import annotation_color, annotation_spans, apply_time_axis, fill_annotation_menu
 from raw_cell_inspection.store import KIND_NONSPECIFIC, KIND_SPECIFIC
@@ -153,6 +155,9 @@ class TraceProcessingWindow(QtWidgets.QWidget):
         bar.addWidget(QtWidgets.QLabel("LUT"))
         bar.addWidget(self.lut_combo)
         bar.addStretch(1)
+        self.raster_export_btn = png_button("Export the raster as a PNG")
+        self.raster_export_btn.clicked.connect(lambda: self._export_widget(self.raster_frame, "raster"))
+        bar.addWidget(self.raster_export_btn)
         note = QtWidgets.QLabel(
             "Each row is one ROI, scaled to its own minimum and maximum. "
             "The squares on the left mark specific (red) and non-specific (blue). "
@@ -181,7 +186,9 @@ class TraceProcessingWindow(QtWidgets.QWidget):
         self.raster_plot.addItem(self.raster_image)
         self.raster_widget.scene().sigMouseClicked.connect(self._on_raster_clicked)
 
-        plots = QtWidgets.QHBoxLayout()
+        self.raster_frame = QtWidgets.QWidget()
+        plots = QtWidgets.QHBoxLayout(self.raster_frame)
+        plots.setContentsMargins(0, 0, 0, 0)
         plots.setSpacing(0)
         plots.addWidget(self.kind_plot)
         plots.addWidget(self.raster_widget, 1)
@@ -189,7 +196,7 @@ class TraceProcessingWindow(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(page)
         layout.addLayout(bar)
         layout.addWidget(note)
-        layout.addLayout(plots, 1)
+        layout.addWidget(self.raster_frame, 1)
         self.sort_combo.currentIndexChanged.connect(self._on_raster_option)
         self.lut_combo.currentIndexChanged.connect(self._on_raster_option)
         return page
@@ -223,6 +230,9 @@ class TraceProcessingWindow(QtWidgets.QWidget):
         bar.addWidget(QtWidgets.QLabel("LUT"))
         bar.addWidget(self.matrix_lut)
         bar.addStretch(1)
+        self.cluster_export_btn = png_button("Export the dendrogram and matrix as a PNG")
+        self.cluster_export_btn.clicked.connect(lambda: self._export_widget(self.cluster_frame, "similarity"))
+        bar.addWidget(self.cluster_export_btn)
         self.cluster_text = QtWidgets.QLabel()
         self.cluster_text.setWordWrap(True)
         self.tree_plot = pg.PlotWidget(title="Dendrogram")
@@ -250,7 +260,8 @@ class TraceProcessingWindow(QtWidgets.QWidget):
         self.cluster_plot.invertY(True)
         self.cluster_plot.setMenuEnabled(False)
         self.tree_plot.setYLink(self.cluster_plot)
-        plots = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        self.cluster_frame = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        plots = self.cluster_frame
         plots.addWidget(self.tree_plot)
         plots.addWidget(self.cluster_plot)
         plots.setStretchFactor(0, 1)
@@ -271,6 +282,20 @@ class TraceProcessingWindow(QtWidgets.QWidget):
         self.similarity_text = QtWidgets.QLabel()
         self.similarity_text.setWordWrap(True)
         self.similarity_text.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        pearson_export = png_button("Export a Pearson matrix as a PNG")
+        pearson_export.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        pearson_menu = QtWidgets.QMenu(pearson_export)
+        pearson_menu.addAction(
+            "Specific matrix", lambda: self._export_item(self.spec_matrix_plot.getPlotItem(), "pearson_specific")
+        )
+        pearson_menu.addAction(
+            "Non-specific matrix",
+            lambda: self._export_item(self.nonspec_matrix_plot.getPlotItem(), "pearson_nonspecific"),
+        )
+        pearson_export.setMenu(pearson_menu)
+        bar = QtWidgets.QHBoxLayout()
+        bar.addStretch(1)
+        bar.addWidget(pearson_export)
         self.spec_matrix_plot = pg.PlotWidget()
         self.nonspec_matrix_plot = pg.PlotWidget()
         self.spec_matrix = pg.ImageItem()
@@ -289,6 +314,7 @@ class TraceProcessingWindow(QtWidgets.QWidget):
         row.addWidget(self.nonspec_matrix_plot, 1)
         page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(page)
+        layout.addLayout(bar)
         layout.addWidget(self.similarity_text)
         layout.addLayout(row, 1)
         return page
@@ -380,7 +406,10 @@ class TraceProcessingWindow(QtWidgets.QWidget):
         group = QtWidgets.QWidget()
         group_layout = QtWidgets.QVBoxLayout(group)
         group_layout.setContentsMargins(0, 0, 0, 0)
+        group_export = png_button("Export the group figure as a PNG")
+        group_export.clicked.connect(lambda: self._export_item(self.group_plot, "z_groups"))
         group_layout.addWidget(group_note)
+        group_layout.addWidget(group_export, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
         group_layout.addWidget(self.group_widget, 1)
 
         right = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
@@ -1150,6 +1179,25 @@ class TraceProcessingWindow(QtWidgets.QWidget):
         self._z_stale = True
         self.z_status.setText(self.z_status.text().split("\n")[0] + "\nTraces or settings changed. Compute again to update the plots.")
 
+    def _export_item(self, item, suffix: str) -> None:
+        self._export(suffix, item=item)
+
+    def _export_widget(self, widget: QtWidgets.QWidget, suffix: str) -> None:
+        self._export(suffix, widget=widget)
+
+    def _export(self, suffix: str, item=None, widget: QtWidgets.QWidget | None = None) -> None:
+        folder = self.main.stack_path.parent if self.main.stack_path else Path.home()
+        stem = safe_filename(self.main.stack_path.stem) if self.main.stack_path else "figure"
+        export_figure(
+            self,
+            self.main.settings,
+            folder,
+            f"{stem}_{safe_filename(suffix)}.png",
+            item=item,
+            widget=widget,
+            status=self.main.statusBar(),
+        )
+
     def _reset_z_plots(self) -> None:
         self._clear_roi_plots()
         self.group_plot.clear()
@@ -1219,12 +1267,25 @@ class TraceProcessingWindow(QtWidgets.QWidget):
                 plot_widget.setXLink(link)
             apply_epoch_axis(plot, fps, z_units)
             plot.setXRange(float(x[0]), float(x[-1]), padding=0.02)
+            holder = QtWidgets.QWidget()
+            holder_layout = QtWidgets.QVBoxLayout(holder)
+            holder_layout.setContentsMargins(0, 0, 0, 0)
+            holder_layout.setSpacing(0)
+            export_row = QtWidgets.QHBoxLayout()
+            export_btn = png_button(f"Export {roi['name']} as a PNG")
+            export_btn.clicked.connect(
+                lambda _checked=False, plot=plot, name=roi["name"]: self._export_item(plot, f"z_{safe_filename(name)}")
+            )
+            export_row.addWidget(export_btn, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
+            export_row.addStretch(1)
+            holder_layout.addLayout(export_row)
+            holder_layout.addWidget(plot_widget)
             if trials.shape[0]:
                 lo = float(np.min(trials))
                 hi = float(np.max(trials))
                 pad = 0.08 * max(hi - lo, 1.0)
                 plot.setYRange(lo - pad, hi + pad, padding=0)
-            self.roi_layout.insertWidget(self.roi_layout.count() - 1, plot_widget)
+            self.roi_layout.insertWidget(self.roi_layout.count() - 1, holder)
             self._roi_plots.append({"plot": plot, "kept": int(trials.shape[0]), "name": roi["name"]})
 
         for kind, means in grouped.items():

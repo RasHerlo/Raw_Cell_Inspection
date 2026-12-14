@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import copy
 import os
-import re
 from datetime import datetime
 from pathlib import Path
 
@@ -12,11 +12,18 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from raw_cell_inspection import __version__
 from raw_cell_inspection.analysis import stack_summary
+from raw_cell_inspection.gui.export_png import export_figure, safe_filename
 from raw_cell_inspection.gui.heatmap_editor import HeatmapEditor, heatmap_state
 from raw_cell_inspection.gui.trace_processing_window import TraceProcessingWindow
 from raw_cell_inspection.gui.image_panel import KIND_COLORS, DisplayControls, ImagePanel
 from raw_cell_inspection.gui.tasks import run_task
 from raw_cell_inspection.gui.trace_panel import TracePanel, annotation_spans
+from raw_cell_inspection.kalman import (
+    DEFAULT_ACQUISITION_NOISE,
+    DEFAULT_GAIN,
+    kalman_path_for,
+    write_kalman_stack,
+)
 from raw_cell_inspection.masks import (
     clip_vertices,
     contains_point,
@@ -38,6 +45,7 @@ from raw_cell_inspection.store import (
     KIND_PREFIX,
     KIND_SPECIFIC,
     PICKLE_SUFFIX,
+    append_roi_outlines,
     load_document,
     new_document,
     pickle_path_for,
@@ -177,6 +185,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stack_panel.sigHover.connect(lambda p: self._on_hover(self.stack_panel, p))
         self.trace_panel.sigFrameChanged.connect(self.set_frame)
         self.trace_panel.sigAnnotationToggled.connect(self.set_annotation_shown)
+        self.trace_panel.sigExportFigure.connect(self._export_trace)
+        self.draw_panel.export_btn.clicked.connect(lambda: self._export_item(self.draw_panel.vb, "draw"))
+        self.stack_panel.export_btn.clicked.connect(lambda: self._export_item(self.stack_panel.vb, "stack"))
         self.frame_slider.valueChanged.connect(self.set_frame)
         self.frame_spin.valueChanged.connect(self.set_frame)
 
@@ -303,6 +314,7 @@ class MainWindow(QtWidgets.QMainWindow):
         file_menu = self.menuBar().addMenu("&File")
         self._action(file_menu, "Open &experiment...", self.open_experiment, "Ctrl+Shift+O")
         self._action(file_menu, "&Load stack...", self.open_stack, keys.Open)
+        self.kalman_action = self._action(file_menu, "&Kalman-filter stack...", self.kalman_filter_stack)
         file_menu.addSeparator()
         self.ref_action = self._action(file_menu, "Load &reference image...", self.load_reference)
         self.import_action = self._action(file_menu, "Load ROIs from &pickle...", self.import_rois)
@@ -329,10 +341,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.fps_spin, self.units_combo, self.draw_source, self.load_ref_btn, self.draw_display,
             self.stack_source, self.stack_display, self.draw_specific_btn, self.draw_nonspecific_btn,
             self.roi_table, self.rename_btn, self.delete_btn, self.frame_slider, self.frame_spin,
-            self.import_btn,
+            self.import_btn, self.draw_panel.export_btn, self.stack_panel.export_btn, self.trace_panel.export_btn,
         ):
             w.setEnabled(on)
-        for a in (self.ref_action, self.import_action, self.save_action, self.heatmap_action, self.trace_action):
+        for a in (
+            self.ref_action, self.import_action, self.save_action, self.heatmap_action, self.trace_action,
+            self.kalman_action,
+        ):
             a.setEnabled(on)
 
     # dirty / title -------------------------------------------------------------
@@ -1038,45 +1053,160 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(message, 8000)
 
     def _add_imported_rois(self, src_rois: list[dict], source_path: Path) -> tuple[int, int]:
-        rois = self.doc["rois"]
-        numbers = self.doc["next_roi_number"]
-        names = {r["name"] for r in rois}
-        next_id = max((r["id"] for r in rois), default=0) + 1
-        now = datetime.now().isoformat(timespec="seconds")
-        added = skipped = 0
-        for src in src_rois:
-            kind = src.get("kind", KIND_SPECIFIC)
-            if kind not in KIND_PREFIX:
-                kind = KIND_SPECIFIC
-            vertices, mask = self._roi_geometry(np.asarray(src["vertices"], dtype=float))
-            if mask is None:
-                skipped += 1
-                continue
-            name = src.get("name") or ""
-            match = re.fullmatch(rf"{KIND_PREFIX[kind]}(\d+)", name)
-            if match:
-                numbers[kind] = max(numbers[kind], int(match.group(1)) + 1)
-            if not name or name in names:
-                while f"{KIND_PREFIX[kind]}{numbers[kind]}" in names:
-                    numbers[kind] += 1
-                name = f"{KIND_PREFIX[kind]}{numbers[kind]}"
-                numbers[kind] += 1
-            names.add(name)
-            rois.append({
-                "id": next_id,
-                "name": name,
-                "kind": kind,
-                "vertices": vertices,
-                "mask": mask,
-                "n_pixels": int(mask["mask"].sum()),
-                "trace": roi_trace(self.stack, mask),
-                "created": now,
-                "modified": now,
-                "imported_from": {"path": str(source_path.resolve()), "name": src.get("name")},
+        return append_roi_outlines(
+            self.stack, self.doc["rois"], self.doc["next_roi_number"], src_rois, source_path
+        )
+
+    # figures -----------------------------------------------------------------
+    def _export_trace(self, kind: str) -> None:
+        suffix = "trace_specific" if kind == KIND_SPECIFIC else "trace_nonspecific"
+        self._export_item(self.trace_panel.plots[kind], suffix)
+
+    def _export_item(self, item, suffix: str) -> None:
+        directory = self.stack_path.parent if self.stack_path else Path.home()
+        stem = safe_filename(self.stack_path.stem) if self.stack_path else "figure"
+        export_figure(
+            self, self.settings, directory, f"{stem}_{suffix}.png", item=item, status=self.statusBar()
+        )
+
+    # Kalman stack ------------------------------------------------------------
+    def kalman_filter_stack(self) -> None:
+        """Write a Kalman-filtered TIFF, open it, and copy the current ROI outlines onto it."""
+        if self.stack is None or self.doc is None or self.stack_path is None:
+            return
+        params = self._ask_kalman_params()
+        if params is None:
+            return
+        dest = kalman_path_for(self.stack_path)
+        if dest.exists():
+            answer = QtWidgets.QMessageBox.question(
+                self,
+                "Kalman stack filter",
+                f"{dest.name} already exists in this folder. Overwrite that movie?\n\n"
+                "Saving afterwards replaces its experiment file and keeps the previous one as a .bak copy.",
+            )
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+        if not self._confirm_discard():
+            return
+        self._run_kalman(dest, *params)
+
+    def _ask_kalman_params(self) -> tuple[float, float] | None:
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Kalman stack filter")
+        noise = QtWidgets.QDoubleSpinBox()
+        noise.setRange(0.0, 1.0)
+        noise.setDecimals(2)
+        noise.setSingleStep(0.01)
+        noise.setValue(DEFAULT_ACQUISITION_NOISE)
+        gain = QtWidgets.QDoubleSpinBox()
+        gain.setRange(0.0, 1.0)
+        gain.setDecimals(2)
+        gain.setSingleStep(0.05)
+        gain.setValue(DEFAULT_GAIN)
+        form = QtWidgets.QFormLayout()
+        form.addRow("Acquisition noise variance", noise)
+        form.addRow("Bias on the prediction", gain)
+        note = QtWidgets.QLabel(
+            "Same recursion as ImageJ's Kalman Stack Filter. "
+            "The first frame is copied unchanged. Each later frame blends the running prediction "
+            "with the new frame. The filtered movie is saved beside this one and opened, "
+            "and the current ROI outlines are copied onto it. "
+            "Traces are then the mean intensity in the filtered frames. This movie stays as it is."
+        )
+        note.setWordWrap(True)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.addWidget(note)
+        layout.addLayout(form)
+        layout.addWidget(buttons)
+        dialog.resize(460, dialog.sizeHint().height())
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return None
+        return float(noise.value()), float(gain.value())
+
+    def _run_kalman(self, dest: Path, acquisition_noise: float, gain: float) -> None:
+        source = self.stack
+        source_name = self.stack_path.name
+        carried = self._carried_experiment()
+
+        def work(progress):
+            write_kalman_stack(
+                source, dest, acquisition_noise, gain, lambda fraction: progress(0.7 * fraction)
+            )
+            filtered = load_stack(dest)
+            summary = stack_summary(filtered, lambda fraction: progress(0.7 + 0.3 * fraction))
+            doc = new_document(stack_signature(dest, filtered))
+            doc["fps"] = carried["fps"]
+            doc["x_units"] = carried["x_units"]
+            doc["summary"] = summary
+            doc["reference_image"] = carried["reference_image"]
+            doc["heatmaps"] = carried["heatmaps"]
+            doc["display"] = carried["display"]
+            doc["trace_processing"] = carried["trace_processing"]
+            append_roi_outlines(
+                filtered, doc["rois"], doc["next_roi_number"], carried["outlines"], carried["source_path"]
+            )
+            return filtered, doc
+
+        def done(result):
+            filtered, doc = result
+            self._install(dest, filtered, doc, pickle_path_for(dest), dirty=True)
+            n_rois = len(doc["rois"])
+            self.statusBar().showMessage(
+                f"Opened {dest.name} with {n_rois} ROI(s) copied from {source_name}. "
+                "Traces are the mean intensity in the filtered frames.",
+                8000,
+            )
+
+        run_task(self, f"Kalman filtering {source_name}...", work, done)
+
+    def _carried_experiment(self) -> dict:
+        doc = self.doc or {}
+        heatmaps = []
+        for hm in doc.get("heatmaps") or []:
+            ranges = []
+            for item in hm.get("ranges") or []:
+                ranges.append([int(item[0]), int(item[1])])
+            heatmaps.append({
+                "name": hm.get("name"),
+                "ranges": ranges,
+                "metric": hm.get("metric", "mean_ratio"),
+                "image": None,
+                "computed_ranges": None,
             })
-            next_id += 1
-            added += 1
-        return added, skipped
+        ref = doc.get("reference_image")
+        reference = None
+        if isinstance(ref, dict) and ref.get("image") is not None:
+            reference = {
+                "image": np.array(ref["image"], copy=True),
+                "source_path": ref.get("source_path") or "",
+                "source_relpath": ref.get("source_relpath"),
+                "note": ref.get("note") or "",
+                "loaded": ref.get("loaded"),
+            }
+        outlines = [
+            {
+                "name": roi.get("name") or "",
+                "kind": roi.get("kind", KIND_SPECIFIC),
+                "vertices": np.array(roi["vertices"], dtype=float, copy=True),
+            }
+            for roi in doc.get("rois") or []
+        ]
+        return {
+            "fps": doc.get("fps"),
+            "x_units": doc.get("x_units") or "frames",
+            "heatmaps": heatmaps,
+            "reference_image": reference,
+            "outlines": outlines,
+            "display": copy.deepcopy(doc.get("display") or {}),
+            "trace_processing": copy.deepcopy(doc.get("trace_processing") or {}),
+            "source_path": str(self.pkl_path),
+        }
 
     # heatmaps ----------------------------------------------------------------
     def open_heatmaps(self) -> None:

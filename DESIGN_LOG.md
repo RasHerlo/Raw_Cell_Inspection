@@ -110,3 +110,12 @@ Supersedes B5 and C1–C4 where they disagree. Schema stays **v1**.
 | D4 | **Pearson** keeps the earlier comparison on its own tab: raw-trace pairwise r, permutation test, two matrices. |
 | D5 | Raster sort adds the same four trees (metric × pooled/within-kind) beside document order and kind order. |
 | D6 | Z-score no longer edits events. A Groups box lists Specific and Non-specific with every ROI checked; unchecked ids are stored so new ROIs stay checked. Baseline is labelled “Baseline (prior to event)”. Frames/seconds for baseline and post-stim are local to this tab and stored as frames. |
+
+## Session 2026-12-14 — Figure export and Kalman stack (v0.4)
+
+Schema stays **v1**. A filtered movie is a new TIFF with its own experiment file.
+
+| ID | Agreement |
+|----|-----------|
+| E1 | **PNG** exports the figure as shown: zoom, LUT, ROI outlines, axes, titles, annotation bands, and the frame cursor. Main window: draw view, stack view, specific trace, and non-specific trace, each its own file. Trace processing: one file for the raster (colour strip and heatmap), one for similarity (dendrogram and matrix). Pearson matrices, each Z-score ROI plot, and the group plot are separate files. Single plots are redrawn at twice the on-screen width. A paired figure is captured together so the rows stay lined up. |
+| E2 | **File → Kalman-filter stack...** uses ImageJ's Kalman stack filter (Mauer). The dialog is prefilled with acquisition-noise variance 0.05 and prediction bias 0.8, both kept in [0, 1]. The first frame is copied unchanged. Later frames use `K = E / (E + V)`, `I = G * I_pred + (1 - G) * M + K * (M - I_pred)`, `E = E * (1 - K)`, with `E` seeded at `V`. The result is `<stack>_kalman.tif` beside the movie, opened as the working stack. Current ROI outlines are copied and their traces recomputed on the filtered frames. Frame rate, axis units, annotation ranges, reference image, and trace-processing settings come along. Heatmap images are cleared. The original movie and pickle stay as they are. The new experiment is unsaved until the next save. |

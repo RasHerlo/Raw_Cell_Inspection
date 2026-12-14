@@ -6,6 +6,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from raw_cell_inspection.gui.export_png import png_button
 from raw_cell_inspection.store import KIND_SPECIFIC
 
 LUT_NAMES = ["grey", "turbo", "viridis", "magma", "jet"]
@@ -154,10 +155,16 @@ class ImagePanel(QtWidgets.QWidget):
         self.image_item.setZValue(0)
         self.vb.addItem(self.image_item)
 
+        self.export_btn = png_button("Export this figure as a PNG")
+        header = QtWidgets.QHBoxLayout()
+        header.setContentsMargins(0, 0, 2, 0)
+        header.addWidget(self.title, 1)
+        header.addWidget(self.export_btn)
+
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(self.title)
+        layout.addLayout(header)
         layout.addWidget(self.path_label)
         layout.addWidget(self.glw, 1)
 

@@ -203,6 +203,69 @@ def test_trace_processing_window(app, tmp_path):
     win.close()
 
 
+def test_export_png_and_kalman_stack(app, tmp_path):
+    from PySide6.QtGui import QImage
+
+    from raw_cell_inspection.gui.export_png import render_graphics_item, render_widget
+    from raw_cell_inspection.gui.main_window import MainWindow
+    from raw_cell_inspection.kalman import kalman_path_for
+
+    n, s = 8, 16
+    stack = np.full((n, s, s), 100, dtype=np.uint16)
+    stack[1:, 4:8, 4:8] = 400
+    path = tmp_path / "rec.tif"
+    tifffile.imwrite(path, stack)
+
+    win = MainWindow()
+    win.show()
+    win.open_stack(str(path))
+    wait_until(app, lambda: win.doc is not None and win.doc["summary"] is not None)
+    win.fps_spin.setValue(10.0)
+    win.draw_specific_btn.setChecked(True)
+    win.draw_panel.sigLassoFinished.emit(square(6, 6, 2))
+    win.doc["heatmaps"].append({
+        "name": "stim",
+        "ranges": [[2, 4]],
+        "metric": "mean_ratio",
+        "image": None,
+        "computed_ranges": None,
+    })
+    win.set_annotation_shown("stim", True)
+    app.processEvents()
+    raw_trace = np.array(win.doc["rois"][0]["trace"], copy=True)
+
+    draw = render_graphics_item(win.draw_panel.vb)
+    trace = render_graphics_item(win.trace_panel.plots["specific"])
+    assert draw.width() > win.draw_panel.glw.width()
+    assert trace.width() > 10 and trace.height() > 10
+    draw_path = tmp_path / "draw.png"
+    assert draw.save(str(draw_path), "PNG")
+    assert not QImage(str(draw_path)).isNull()
+
+    win.open_trace_processing()
+    tw = win.trace_window
+    tw.show()
+    app.processEvents()
+    raster = render_widget(tw.raster_frame)
+    assert raster.width() > 10 and raster.height() > 10
+
+    dest = kalman_path_for(path)
+    win._run_kalman(dest, 0.05, 0.8)
+    wait_until(app, lambda: win.stack_path == dest and win.doc is not None and win.doc["summary"] is not None)
+    assert win.dirty
+    assert win.doc["fps"] == 10.0
+    assert win.doc["heatmaps"][0]["name"] == "stim"
+    assert win.doc["heatmaps"][0]["image"] is None
+    roi = win.doc["rois"][0]
+    assert roi["name"] == "S1"
+    assert roi["imported_from"]["name"] == "S1"
+    assert not np.allclose(roi["trace"], raw_trace)
+    assert roi["trace"][0] == pytest.approx(100)
+    assert path.exists()
+    win.dirty = False
+    win.close()
+
+
 def test_open_dialog_starts_at_the_last_experiment(tmp_path):
     experiment = tmp_path / "rec_rci.pkl"
     stack = tmp_path / "rec.tif"

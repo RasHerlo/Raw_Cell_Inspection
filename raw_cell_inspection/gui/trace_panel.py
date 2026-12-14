@@ -6,6 +6,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore, QtWidgets
 
+from raw_cell_inspection.gui.export_png import png_button
 from raw_cell_inspection.gui.image_panel import KIND_COLORS
 from raw_cell_inspection.store import KIND_NONSPECIFIC, KIND_SPECIFIC
 
@@ -81,6 +82,7 @@ def apply_time_axis(plot: pg.PlotItem, fps: float | None, units: str) -> None:
 class TracePanel(QtWidgets.QWidget):
     sigFrameChanged = QtCore.Signal(int)
     sigAnnotationToggled = QtCore.Signal(str, bool)
+    sigExportFigure = QtCore.Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -89,10 +91,17 @@ class TracePanel(QtWidgets.QWidget):
         self.annotation_button.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
         self.annotation_menu = QtWidgets.QMenu(self.annotation_button)
         self.annotation_button.setMenu(self.annotation_menu)
+        self.export_btn = png_button("Export a trace as a PNG")
+        self.export_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        export_menu = QtWidgets.QMenu(self.export_btn)
+        export_menu.addAction("Specific trace", lambda: self.sigExportFigure.emit(KIND_SPECIFIC))
+        export_menu.addAction("Non-specific trace", lambda: self.sigExportFigure.emit(KIND_NONSPECIFIC))
+        self.export_btn.setMenu(export_menu)
         bar = QtWidgets.QHBoxLayout()
         bar.setContentsMargins(4, 2, 4, 0)
         bar.addWidget(self.annotation_button, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
         bar.addStretch(1)
+        bar.addWidget(self.export_btn)
 
         self.glw = pg.GraphicsLayoutWidget()
         layout = QtWidgets.QVBoxLayout(self)
